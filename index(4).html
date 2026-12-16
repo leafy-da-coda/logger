@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Leaf Mention Log</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: #f2f5ee;
+    color: #1d2a1f;
+    font: 16px/1.5 Georgia, "Times New Roman", serif;
+  }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 28px 16px 60px; }
+  h1 { font-size: 2rem; margin: 0 0 4px; letter-spacing: -0.01em; }
+  .sub { color: #5b6b5e; margin: 0 0 20px; font-size: .95rem; }
+  .bar {
+    overflow: hidden;
+    padding: 12px 14px; background: #ffffff;
+    border: 1px solid #d3dccf; border-radius: 6px; margin-bottom: 14px;
+  }
+  .status { float: left; margin: 4px 12px 4px 0; font: .9rem system-ui, sans-serif; }
+  .dot { display: inline-block; margin-right: 8px; width: 10px; height: 10px; border-radius: 50%; background: #5b6b5e; }
+  .dot.ok { background: #2f6b3f; }
+  .dot.err { background: #9a3b1f; }
+  .spacer { display: none; }
+  button, input[type=search] {
+    font: .9rem system-ui, sans-serif; color: #1d2a1f;
+    background: #ffffff; border: 1px solid #d3dccf;
+    border-radius: 5px; padding: 7px 12px;
+  }
+  button { cursor: pointer; margin: 2px 6px 2px 0; }
+  #csvbox { display: none; width: 100%; height: 12em; font: 12px monospace; margin-top: 10px; }
+  button.primary { background: #2f6b3f; color: #ffffff; border-color: #2f6b3f; }
+  button.danger { color: #9a3b1f; }
+  button:focus, input:focus { outline: 2px solid #2f6b3f; }
+  label.opt { font: .85rem system-ui, sans-serif; color: #5b6b5e; display: inline-block; margin: 4px 10px 4px 0; }
+  .stats { font: .85rem system-ui, sans-serif; color: #5b6b5e; margin: 0 0 10px; }
+  .entry {
+    background: #ffffff; border: 1px solid #d3dccf;
+    border-left: 4px solid #2f6b3f; border-radius: 6px;
+    padding: 12px 14px; margin-bottom: 10px;
+  }
+  .meta {  font: .85rem system-ui, sans-serif; color: #5b6b5e; margin-bottom: 4px; }
+  .meta span { margin-left: 14px; }
+  .meta b { color: #1d2a1f; font-size: .95rem; }
+  .msg { overflow-wrap: anywhere; white-space: pre-wrap; }
+  mark { background: #d8ecc0; color: inherit; padding: 0 2px; border-radius: 2px; }
+  .empty { text-align: center; color: #5b6b5e; padding: 40px 10px; border: 1px dashed #d3dccf; border-radius: 6px; }
+  .note { font: .8rem system-ui, sans-serif; color: #5b6b5e; margin-top: 24px; }
+  details { margin-top: 14px; font: .85rem system-ui, sans-serif; }
+  details input[type=text] { width: 100%; font: .85rem monospace; padding: 7px; background: #ffffff; color: #1d2a1f; border: 1px solid #d3dccf; border-radius: 5px; margin-top: 6px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Leaf mention log</h1>
+  <p class="sub">Watches KChat and keeps a record of every message that mentions “leaf” or “leafsong”.</p>
+
+  <div class="bar">
+    <div class="status"><span class="dot" id="dot"></span><span id="status">Starting…</span></div>
+    <div class="spacer"></div>
+    <label class="opt"><input type="checkbox" id="inside"> Also match inside longer words</label>
+    <button class="primary" id="csv">Download CSV</button>
+    <button class="danger" id="clear">Clear this view</button>
+  </div>
+
+  <textarea id="csvbox" readonly aria-label="CSV text"></textarea>
+
+  <input type="search" id="q" placeholder="Search the log by name or message" style="width:100%;margin-bottom:10px" aria-label="Search the log">
+  <p class="stats" id="stats"></p>
+  <div id="list"></div>
+
+  <details>
+    <summary>Feed settings</summary>
+    <label for="url" class="opt" style="margin-top:8px">Message feed URL</label>
+    <input type="text" id="url" spellcheck="false">
+    <p class="note" style="margin-top:6px">Changing the feed URL reloads the page.</p>
+    <label for="collector" class="opt" style="margin-top:12px">Collector URL (your Cloudflare Worker address, optional)</label>
+    <input type="text" id="collector" spellcheck="false" placeholder="https://leaf-log.your-name.workers.dev">
+  </details>
+
+  <p class="note">
+    Background collectors (a Cloudflare Worker every minute and a GitHub job every 5 minutes) save mentions even while this page is closed.
+    While this page is open it also checks every 3 seconds. “Clear this view” only clears this browser; saved mentions return on the next refresh.
+    Email addresses shown are made up from the sender’s name and end in .invalid, so they can’t belong to a real person.
+  </p>
+</div>
+
+<script>
+(function () {
+  var DEFAULT_URL = "https://kobochat-28760-default-rtdb.firebaseio.com/messages/group.json";
+  var STORE = "leafMentionLog.v1";
+  var URL_KEY = "leafMentionLog.url";
+  var COLLECTOR_KEY = "leafMentionLog.collector";
+  var POLL_MS = 3000;
+  var FIRST_LOAD = 1000;
+  var POLL_LOAD = 100;
+
+  var $ = function (id) { return document.getElementById(id); };
+  var log = [];            // array of entries, newest first
+  var seen = {};           // message key -> true
+  var timer = null;
+
+  // XMLHttpRequest wrapper (this page avoids fetch/Promise/WebSocket for Kobo's old browser)
+  function getJSON(url, cb) {
+    var x = new XMLHttpRequest();
+    var done = false;
+    function finish(err, data) { if (done) return; done = true; cb(err, data); }
+    try { x.open("GET", url, true); } catch (e) { return finish(e); }
+    x.timeout = 20000;
+    x.onreadystatechange = function () {
+      if (x.readyState !== 4) return;
+      if (x.status >= 200 && x.status < 300) {
+        try { finish(null, JSON.parse(x.responseText)); } catch (e) { finish(new Error("bad JSON")); }
+      } else {
+        finish(new Error(x.status ? "HTTP " + x.status : "network error"), null);
+      }
+    };
+    x.ontimeout = function () { finish(new Error("timeout")); };
+    x.onerror = function () { finish(new Error("network error")); };
+    try { x.send(null); } catch (e) { finish(e); }
+  }
+
+  function safeGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function safeSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+
+  var feedUrl = safeGet(URL_KEY) || DEFAULT_URL;
+  $("url").value = feedUrl;
+  $("url").addEventListener("change", function () {
+    var v = $("url").value.trim() || DEFAULT_URL;
+    safeSet(URL_KEY, v);
+    location.reload();
+  });
+
+  // Load saved log
+  try {
+    var saved = JSON.parse(safeGet(STORE) || "[]");
+    if (Array.isArray(saved)) {
+      log = saved;
+      log.forEach(function (e) { seen[e.id] = true; });
+    }
+  } catch (e) { log = []; }
+
+  function save() { safeSet(STORE, JSON.stringify(log)); }
+
+  function matcher() {
+    return $("inside").checked ? /leaf(song)?/i : /\bleaf(song)?\b/i;
+  }
+
+  // Made-up email from the display name (never uses the real account ID)
+  function fakeEmail(name) {
+    var slug = String(name || "unknown").toLowerCase().replace(/[^a-z0-9]+/g, "") || "user";
+    var h = 5381, s = String(name || "unknown");
+    for (var i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+    return slug.slice(0, 16) + "." + h.toString(36).slice(0, 4) + "@leafwatch.invalid";
+  }
+
+  function toEntry(key, m) {
+    if (!m || typeof m !== "object") return null;
+    var text = m.message != null ? m.message : m.text;
+    if (typeof text !== "string") return null;
+    var t = typeof m.time === "number" ? m.time : Date.parse(m.timestamp);
+    if (!isFinite(t)) t = Date.now();
+    var name = m.name || m.username || "Unknown";
+    return { id: key, name: String(name), email: fakeEmail(name), message: text, time: t };
+  }
+
+  function ingest(data) {
+    if (!data || typeof data !== "object") return 0;
+    var re = matcher();
+    var fresh = [];
+    Object.keys(data).forEach(function (key) {
+      if (seen[key]) return;
+      var e = toEntry(key, data[key]);
+      if (e && re.test(e.message)) { fresh.push(e); seen[key] = true; }
+    });
+    if (fresh.length) {
+      log = log.concat(fresh).sort(function (a, b) { return b.time - a.time; });
+      save();
+    }
+    return fresh.length;
+  }
+
+  function endpoint(limit) {
+    var sep = feedUrl.indexOf("?") === -1 ? "?" : "&";
+    return feedUrl + sep + "orderBy=" + encodeURIComponent('"$key"') + "&limitToLast=" + limit;
+  }
+
+  function setStatus(kind, text) {
+    $("dot").className = "dot " + (kind || "");
+    $("status").textContent = text;
+  }
+
+  var first = true, polling = false;
+  function poll() {
+    if (polling) return;           // don't stack requests on a slow e-reader connection
+    polling = true;
+    var limit = first ? FIRST_LOAD : POLL_LOAD;
+    getJSON(endpoint(limit), function (err, data) {
+      polling = false;
+      if (err) {
+        setStatus("err", "Can\u2019t reach the chat feed (" + err.message + "). Retrying\u2026");
+        return;
+      }
+      var n = ingest(data);
+      first = false;
+      var t = new Date().toLocaleTimeString();
+      setStatus("ok", "Watching \u00b7 checked " + t + (n ? " \u00b7 " + n + " new" : ""));
+      if (n || $("list").children.length === 0) render();
+    });
+  }
+
+  function highlight(parent, text) {
+    var re = new RegExp(matcher().source, "ig");
+    var last = 0, m;
+    while ((m = re.exec(text)) !== null) {
+      if (m[0] === "") { re.lastIndex++; continue; }
+      if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+      var mk = document.createElement("mark");
+      mk.textContent = m[0];
+      parent.appendChild(mk);
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+  }
+
+  function render() {
+    var q = $("q").value.trim().toLowerCase();
+    var shown = log.filter(function (e) {
+      return !q || e.name.toLowerCase().indexOf(q) !== -1 || e.message.toLowerCase().indexOf(q) !== -1;
+    });
+    $("stats").textContent = log.length + " logged" + (q ? " · " + shown.length + " match your search" : "");
+    var list = $("list");
+    list.textContent = "";
+    if (!shown.length) {
+      var d = document.createElement("div");
+      d.className = "empty";
+      d.textContent = log.length ? "No log entries match that search." : "No mentions yet. New ones will appear here as they’re sent.";
+      list.appendChild(d);
+      return;
+    }
+    shown.slice(0, 500).forEach(function (e) {
+      var box = document.createElement("div"); box.className = "entry";
+      var meta = document.createElement("div"); meta.className = "meta";
+      var b = document.createElement("b"); b.textContent = e.name;
+      var em = document.createElement("span"); em.textContent = e.email;
+      var tm = document.createElement("span"); tm.textContent = new Date(e.time).toLocaleString();
+      meta.appendChild(b); meta.appendChild(em); meta.appendChild(tm);
+      var msg = document.createElement("div"); msg.className = "msg";
+      highlight(msg, e.message);
+      box.appendChild(meta); box.appendChild(msg);
+      list.appendChild(box);
+    });
+    if (shown.length > 500) {
+      var more = document.createElement("p"); more.className = "note";
+      more.textContent = "Showing the newest 500. The CSV download includes everything.";
+      list.appendChild(more);
+    }
+  }
+
+  function csvCell(v) {
+    v = String(v);
+    if (/^[=+\-@\t\r]/.test(v)) v = "'" + v;   // stop spreadsheet formula injection
+    return '"' + v.replace(/"/g, '""') + '"';
+  }
+
+  $("csv").addEventListener("click", function () {
+    var rows = [["Time (ISO)", "Name", "Email (made up)", "Message"]];
+    log.forEach(function (e) { rows.push([new Date(e.time).toISOString(), e.name, e.email, e.message]); });
+    var csv = "\ufeff" + rows.map(function (r) { return r.map(csvCell).join(","); }).join("\r\n");
+    var box = $("csvbox");
+    var canDownload = false;
+    try {
+      canDownload = !!(window.Blob && window.URL && URL.createObjectURL &&
+                       "download" in document.createElement("a"));
+    } catch (e) {}
+    if (canDownload) {
+      var a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+      a.download = "leaf-mention-log.csv";
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    } else {
+      box.value = csv;               // e-reader fallback: show text instead of a download
+      box.style.display = "block";
+      box.focus(); box.select();
+    }
+  });
+
+  var armed = false, armTimer = null;
+  $("clear").addEventListener("click", function () {
+    var btn = $("clear");
+    if (!armed) {
+      armed = true; btn.textContent = "Click again to clear";
+      armTimer = setTimeout(function () { armed = false; btn.textContent = "Clear this view"; }, 4000);
+      return;
+    }
+    clearTimeout(armTimer); armed = false; btn.textContent = "Clear this view";
+    log = []; save(); render();   // messages stay in "seen" so they aren't instantly re-added this session
+  });
+
+  $("q").addEventListener("input", render);
+  $("inside").addEventListener("change", function () {
+    seen = {}; log.forEach(function (e) { seen[e.id] = true; });
+    first = true; poll(); render();
+  });
+
+  // Mentions saved by the always-on collectors (Cloudflare Worker and/or log.json in the repo)
+  function mergeList(list) {
+    if (!Array.isArray(list)) return;
+    var added = 0;
+    list.forEach(function (e) {
+      if (e && e.id && !seen[e.id] && typeof e.message === "string") {
+        log.push({ id: e.id, name: String(e.name || "Unknown"), email: e.email || fakeEmail(e.name),
+                   message: e.message, time: Number(e.time) || 0 });
+        seen[e.id] = true; added++;
+      }
+    });
+    if (added) {
+      log.sort(function (a, b) { return b.time - a.time; });
+      save(); render();
+    }
+  }
+
+  function loadServerLog() {
+    var sep;
+    var sources = ["log.json?ts=" + Date.now()];
+    var w = ($("collector").value || "").trim();
+    if (w) { sep = w.indexOf("?") === -1 ? "?" : "&"; sources.unshift(w + sep + "ts=" + Date.now()); }
+    sources.forEach(function (u) {
+      getJSON(u, function (err, data) { if (!err) mergeList(data); });
+    });
+  }
+
+  $("collector").value = safeGet(COLLECTOR_KEY) || "";
+  $("collector").addEventListener("change", function () {
+    safeSet(COLLECTOR_KEY, $("collector").value.trim());
+    loadServerLog();
+  });
+
+  render();
+  loadServerLog();
+  poll();
+  timer = setInterval(poll, POLL_MS);
+  setInterval(loadServerLog, 60000);
+})();
+</script>
+</body>
+</html>
